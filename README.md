@@ -91,6 +91,13 @@ append an explicit warning to the response rather than returning ambiguous conte
 silently — cheapest fix that doesn't require guessing at tab-targeting logic this
 server has no way to implement.
 
+**Rule: never use this tool to find, open, close or otherwise manage browser tabs.** It has no
+concept of "whose tab this is" -- a query matches by name across the whole window, including tabs
+that belong to someone or something else, with nothing enforcing a boundary. A browser's own
+extension tooling that scopes actions to a single owner is the right place for tab management;
+this tool is for reading or clicking *inside* windows that aren't a browser at all, without ever
+touching the real mouse unless explicitly asked to.
+
 ## Second real bug found via real use: `max_depth` was silently dead (2026-08-30)
 
 Real-world use separately reported that reading a browser window with the (then-)default
