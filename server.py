@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 
 # Windows console codepages (e.g. cp1252) can't encode characters some apps put in
 # window titles (zero-width spaces, emoji, etc.) -- force UTF-8 so a stray character
@@ -224,9 +225,9 @@ def read_window(title: str, max_depth: int = 40) -> str:
     window's dump looks like it's missing content, try an even higher value before
     assuming the content isn't there.
     """
-    win = _locate_window(title)
+    win, err = _locate_window(title)
     if win is None:
-        return f"No window found matching title starting with: {title!r}"
+        return err
 
     lines = []
     counter = [0]
@@ -323,20 +324,43 @@ def _element_browser_warning(elem):
         return ""
 
 
+def _title_key(s):
+    # Edge hides a U+200B in its window titles; format characters (category Cf) never match
+    # what a caller types, so they're dropped along with case and repeated whitespace.
+    return _norm("".join(ch for ch in (s or "") if unicodedata.category(ch) != "Cf")).lower()
+
+
 def _locate_window(title):
-    # Substring, case-insensitive match -- not anchored to the start. A prefix anchor
-    # breaks the moment a title gains a leading indicator (Notepad's unsaved-changes
-    # "*", a browser tab's favicon-adjacent text, etc.), which is common enough that
-    # substring matching is the safer default.
-    desktop = Desktop(backend="uia")
-    needle = title.lower()
-    for w in desktop.windows():
+    """Find exactly one top-level window by title. Returns (window, None) or (None, reason).
+
+    An exact title wins. Otherwise a single substring match is used -- substring, not prefix,
+    because titles gain leading indicators (Notepad's unsaved "*"). Several matches are
+    listed, never guessed: this used to return the first substring match in z-order, so
+    "MyGame" picked a chat window titled "MyGame research summary" over the game window
+    titled exactly "MyGame" (found in real use). For read tools that silently reads
+    the wrong window; for click/type it could act in one.
+    """
+    needle = _title_key(title)
+    exact, partial = [], []
+    for w in Desktop(backend="uia").windows():
         try:
-            if needle in w.window_text().lower():
-                return w
+            text = w.window_text()
         except Exception:
             continue
-    return None
+        key = _title_key(text)
+        if key == needle:
+            exact.append((w, text))
+        elif needle in key:
+            partial.append((w, text))
+    pool = exact or partial
+    if len(pool) == 1:
+        return pool[0][0], None
+    if not pool:
+        return None, f"No window found matching title: {title!r}"
+    listing = "\n".join(f"  - {_norm(t) or '(untitled)'}" for _, t in pool[:15])
+    how = "have exactly that title" if exact else "contain that title"
+    return None, (f"{len(pool)} windows {how} ({title!r}), so none was picked. Pass more of the "
+                  f"title so it matches one:\n{listing}")
 
 
 def _resolve_target(title, name, control_type, exact_match, index):
@@ -346,9 +370,9 @@ def _resolve_target(title, name, control_type, exact_match, index):
     including the deliberate "ambiguous, here are your options" case, which is a
     result, not a failure.
     """
-    win = _locate_window(title)
+    win, err = _locate_window(title)
     if win is None:
-        return None, f"No window found matching title starting with: {title!r}"
+        return None, err
 
     matches = []
     _find_elements(win, name, control_type, exact_match, matches)
@@ -498,7 +522,7 @@ def _owning_window(target, title):
             return top
     except Exception:
         pass
-    return _locate_window(title)
+    return _locate_window(title)[0]
 
 
 def _scope_refusal(target, title, who, allow_other_window, allow_other_session, verb):
@@ -814,9 +838,9 @@ def find_in_window(title: str, query: str, max_depth: int = 40) -> str:
     Chromium-based browser windows nest real page content much deeper than native app
     windows typically do -- the default here (40) was raised specifically for that.
     """
-    win = _locate_window(title)
+    win, err = _locate_window(title)
     if win is None:
-        return f"No window found matching title starting with: {title!r}"
+        return err
 
     lines = []
     counter = [0]
@@ -825,6 +849,220 @@ def find_in_window(title: str, query: str, max_depth: int = 40) -> str:
     matches = [l for l in lines if q in l.lower()]
     result = "\n".join(matches) if matches else f"No matches for {query!r} in window {title!r}."
     return result + _sparse_tree_note(win, lines) + _browser_warning(win.window_text())
+
+
+# --- OCR: text from windows that expose nothing to UI Automation ---------------------------
+#
+# Added 2026-09-26 for a Unity game that paints everything as pixels:
+# read_window returned only window chrome. Windows ships its own OCR engine
+# (Windows.Media.Ocr), so this reads the pixels instead -- no cloud call, ~1s per window.
+#
+# Tested against that game's own screens before shipping. What held:
+#   - Menu labels read correctly at 2x upscale ("Return to Title", "Save Data", ...).
+#   - Its thin pixel-font DIGITS did not read at all in a plain pass, at any scale -- a
+#     "Silver Coins 7900" panel came back as the label only. Thresholding the image to
+#     black/white and thickening the strokes fixed the digits (7900, 5.27% exact) but
+#     lost the labels. So there are two kinds of pass, merged by position: a plain pass,
+#     then binarized passes that only ADD lines where nothing was read already.
+#   - Misreads still happen ("Silver Coire", "601 d3hard" for "Goldshard"). The output
+#     says so, and saves the captured image so a caller can check a value that matters.
+
+_OCR_SCALE = 2
+_OCR_BINARY_THRESHOLDS = (100, 60)  # dim game text sat at 100-105 grey on black
+_OCR_DIR = os.path.join(os.environ.get("TEMP", "."), "uia-reader")
+
+
+def _capture_window(hwnd):
+    """Return (PIL image, method) for a window, or (None, reason).
+
+    PrintWindow with PW_RENDERFULLCONTENT asks the window to render itself, so it works
+    even when other windows cover it. Some GPU-drawn windows answer with a black frame; in
+    that case fall back to copying the screen, which only shows what is actually visible.
+    """
+    import ctypes
+    import ctypes.wintypes as W
+    from PIL import Image, ImageGrab
+
+    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+    # Handles are pointer-sized; ctypes' default int return would truncate them on 64-bit.
+    for fn in (user32.GetDC, gdi32.CreateCompatibleDC, gdi32.CreateCompatibleBitmap,
+               gdi32.SelectObject):
+        fn.restype = ctypes.c_void_p
+    user32.PrintWindow.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint)
+    user32.ReleaseDC.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    gdi32.CreateCompatibleDC.argtypes = (ctypes.c_void_p,)
+    gdi32.CreateCompatibleBitmap.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_int)
+    gdi32.SelectObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    gdi32.DeleteObject.argtypes = (ctypes.c_void_p,)
+    gdi32.DeleteDC.argtypes = (ctypes.c_void_p,)
+    gdi32.GetDIBits.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint)
+    hwnd = ctypes.c_void_p(hwnd)
+    if user32.IsIconic(hwnd):
+        return None, "the window is minimized -- restore it first; a minimized window has no pixels to read"
+    r = W.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    width, height = r.right - r.left, r.bottom - r.top
+    if width <= 0 or height <= 0:
+        return None, "the window has no size"
+
+    img = None
+    hdc_screen = user32.GetDC(0)
+    hdc = gdi32.CreateCompatibleDC(hdc_screen)
+    hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, width, height)
+    old = gdi32.SelectObject(hdc, hbmp)
+    try:
+        if user32.PrintWindow(hwnd, hdc, 2):  # PW_RENDERFULLCONTENT
+            class BIH(ctypes.Structure):
+                _fields_ = [("biSize", W.DWORD), ("biWidth", W.LONG), ("biHeight", W.LONG),
+                            ("biPlanes", W.WORD), ("biBitCount", W.WORD),
+                            ("biCompression", W.DWORD), ("biSizeImage", W.DWORD),
+                            ("biXPelsPerMeter", W.LONG), ("biYPelsPerMeter", W.LONG),
+                            ("biClrUsed", W.DWORD), ("biClrImportant", W.DWORD)]
+            bih = BIH(ctypes.sizeof(BIH), width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
+            buf = ctypes.create_string_buffer(width * height * 4)
+            gdi32.SelectObject(hdc, old)
+            if gdi32.GetDIBits(hdc, hbmp, 0, height, buf, ctypes.byref(bih), 0):
+                img = Image.frombuffer("RGB", (width, height), buf.raw, "raw", "BGRX", 0, 1)
+    finally:
+        gdi32.SelectObject(hdc, old)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc)
+        user32.ReleaseDC(0, hdc_screen)
+
+    if img is not None and img.convert("L").getextrema()[1] > 16:
+        return img, "PrintWindow (reads the window even if something covers it)"
+    img = ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom), all_screens=True)
+    return img, ("screen copy -- this window did not render itself, so anything covering it "
+                 "is in the image instead")
+
+
+async def _ocr_lines(img, tag):
+    from PIL import Image
+    from winrt.windows.graphics.imaging import SoftwareBitmap, BitmapPixelFormat
+    from winrt.windows.media.ocr import OcrEngine
+
+    engine = OcrEngine.try_create_from_user_profile_languages()
+    if engine is None:
+        raise RuntimeError("no Windows OCR language is installed for this user profile")
+    rgba = img.convert("RGBA")
+    red, green, blue, alpha = rgba.split()
+    bgra = Image.merge("RGBA", (blue, green, red, alpha)).tobytes()
+    bitmap = SoftwareBitmap.create_copy_from_buffer(
+        bgra, BitmapPixelFormat.BGRA8, rgba.width, rgba.height)
+    result = await engine.recognize_async(bitmap)
+    lines = []
+    for line in result.lines:
+        words = list(line.words)
+        if not words:
+            continue
+        rects = [w.bounding_rect for w in words]
+        lines.append({
+            "x0": min(b.x for b in rects) / _OCR_SCALE,
+            "y0": min(b.y for b in rects) / _OCR_SCALE,
+            "x1": max(b.x + b.width for b in rects) / _OCR_SCALE,
+            "y1": max(b.y + b.height for b in rects) / _OCR_SCALE,
+            "text": line.text,
+            "pass": tag,
+        })
+    return lines
+
+
+def _boxes_overlap(a, b):
+    ix = max(0.0, min(a["x1"], b["x1"]) - max(a["x0"], b["x0"]))
+    iy = max(0.0, min(a["y1"], b["y1"]) - max(a["y0"], b["y0"]))
+    smaller = min((a["x1"] - a["x0"]) * (a["y1"] - a["y0"]),
+                  (b["x1"] - b["x0"]) * (b["y1"] - b["y0"])) or 1.0
+    return ix * iy / smaller > 0.3
+
+
+@mcp.tool()
+async def ocr_window(title: str, region: list[int] = None, save_image: bool = True) -> str:
+    """Read the TEXT in a window by OCR -- for windows that expose nothing to UI Automation.
+
+    Use this when read_window says a window is "not exposed to UI Automation": games,
+    canvases, custom-drawn apps. It captures the window's pixels and runs Windows' own
+    built-in OCR engine on them (local, no network). Read-only: it never clicks or types.
+
+    `title` is matched like every other tool here: an exact title wins, otherwise a single
+    partial match is used, and if several windows match it lists them instead of picking.
+
+    Each output line is `(x,y) text`, where x,y is the top-left of that text in window
+    pixels -- the same pixels as the saved image, so a caller can crop/zoom the image at
+    that spot to check a value. OCR can misread stylised fonts (letters as digits and back),
+    so verify anything that matters against the image. Icons and pictures are not read at
+    all: look at the image for those.
+
+    `region` = [x0, y0, x1, y1] in window pixels reads and saves only that part of the
+    window. Use it to look at a few numbers: a vision model's cost scales with image area,
+    so a small crop costs a small fraction of the whole window. Coordinates in the output
+    stay in whole-window pixels either way.
+
+    Known weak spot, measured: pixel fonts with SLASHED ZEROS (e.g. one game's number
+    panels) read 0 as 8, B or ø -- "862000" came back as "8688B". No preprocessing tried
+    fixed it reliably. Treat digits in such fonts as unverified and check the image.
+    """
+    try:
+        import PIL  # noqa: F401
+        import winrt.windows.media.ocr  # noqa: F401
+    except ImportError as e:
+        return (f"OCR is unavailable: {e}. Install with: pip install pillow "
+                f"winrt-runtime winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging "
+                f"winrt-Windows.Storage.Streams winrt-Windows.Globalization "
+                f"winrt-Windows.Foundation winrt-Windows.Foundation.Collections")
+    from PIL import Image, ImageFilter, ImageOps
+
+    win, err = _locate_window(title)
+    if win is None:
+        return err
+    win_title = win.window_text()
+    img, method = _capture_window(win.handle)
+    if img is None:
+        return f"Could not capture {win_title!r}: {method}."
+    offset = (0, 0)
+    if region is not None:
+        if len(region) != 4:
+            return "region must be [x0, y0, x1, y1] in window pixels."
+        x0, y0 = max(0, int(region[0])), max(0, int(region[1]))
+        x1, y1 = min(img.width, int(region[2])), min(img.height, int(region[3]))
+        if x1 <= x0 or y1 <= y0:
+            return (f"region {region} is empty or outside the window, which is "
+                    f"{img.width}x{img.height}.")
+        img, offset = img.crop((x0, y0, x1, y1)), (x0, y0)
+
+    started = time.time()
+    size = (img.width * _OCR_SCALE, img.height * _OCR_SCALE)
+    merged = await _ocr_lines(img.resize(size, Image.LANCZOS), "plain")
+    grey = img.convert("L").resize(size, Image.NEAREST)
+    for threshold in _OCR_BINARY_THRESHOLDS:
+        binary = grey.point(lambda p, t=threshold: 255 if p > t else 0)
+        binary = binary.filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(1))
+        for line in await _ocr_lines(ImageOps.invert(binary), f"binary{threshold}"):
+            if not any(_boxes_overlap(line, kept) for kept in merged):
+                merged.append(line)
+    merged.sort(key=lambda l: (round(l["y0"] / 12), l["x0"]))
+    elapsed = time.time() - started
+
+    image_note = ""
+    if save_image:
+        os.makedirs(_OCR_DIR, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", win_title)[:40] or "window"
+        suffix = f"-{offset[0]}_{offset[1]}" if region is not None else ""
+        path = os.path.join(_OCR_DIR, f"ocr-{safe}{suffix}.png")
+        img.save(path)
+        image_note = f"\nImage: {path} (read it for icons, or to check a value)"
+
+    area = f"region at ({offset[0]},{offset[1]}) " if region is not None else ""
+    header = (f"OCR of {win_title!r}, {area}{img.width}x{img.height}, captured by {method}, "
+              f"{len(merged)} line(s) in {elapsed:.1f}s.{image_note}")
+    if not merged:
+        return (header + "\n\nNo text recognised. That is not proof the window has none -- "
+                "check the image.")
+    body = "\n".join(f"({int(l['x0']) + offset[0]},{int(l['y0']) + offset[1]}) {l['text']}"
+                     for l in merged)
+    return (header + "\n\n" + body + "\n\n[uia-reader note] OCR text, not UI Automation: "
+            "stylised fonts can misread, and background art can produce stray fragments. "
+            "Verify any value that matters against the image.")
 
 
 if __name__ == "__main__":

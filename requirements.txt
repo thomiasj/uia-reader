@@ -1,2 +1,11 @@
 pywinauto==0.6.9
 mcp<2
+# ocr_window only -- the rest of the server runs without these
+pillow
+winrt-runtime<4
+winrt-Windows.Media.Ocr<4
+winrt-Windows.Graphics.Imaging<4
+winrt-Windows.Storage.Streams<4
+winrt-Windows.Globalization<4
+winrt-Windows.Foundation<4
+winrt-Windows.Foundation.Collections<4

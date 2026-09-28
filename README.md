@@ -53,6 +53,47 @@ Replace `C:\path\to\uia-reader` with wherever you cloned this repo.
   guessing.
 - `type_into_element(title, name, text, control_type="Edit", exact_match=True, index=None)`
   — write text into an editable control. Same disambiguation rule as `click_element`.
+- `ocr_window(title, region=None, save_image=True)` — read the **text in a window's
+  pixels** with Windows' built-in OCR, for windows that expose nothing to UI Automation
+  (games, canvases). Read-only. Returns `(x,y) text` lines in window pixels and saves the
+  captured image so a caller can check a value or look at icons. See below.
+
+## OCR for windows that expose nothing (2026-09-26)
+
+Added for a Unity game: `read_window` returned only the title bar, because
+the game paints every button and number itself. `ocr_window` captures the window and runs
+`Windows.Media.Ocr` on it — local, no network, about a second for a whole window.
+
+**Capture.** `PrintWindow` with `PW_RENDERFULLCONTENT` first, which reads the window even
+when something covers it (it worked for the Unity game). If that returns a black frame, it
+falls back to copying the screen and says so, since a screen copy includes whatever is on
+top. A minimized window is refused: it has no pixels.
+
+**Two passes, because one setting didn't read everything.** Measured on the game's screens:
+
+| Pass | Labels ("Return to Title", "Save Data") | Thin pixel digits ("7900", "5.27%") |
+|---|---|---|
+| Plain, 2x upscale | read | **not read at all**, at any scale tried |
+| Black/white threshold + thickened strokes | mostly lost | read exactly |
+
+So the tool runs the plain pass, then threshold passes that only *add* lines where nothing
+was read already.
+
+**Known weak spot: slashed zeros.** The same game's larger number panels use a zero with a
+slash through it. Every setting tried read it as `8`, `B` or `ø`: `862000` came back as
+`8688B`, `1260` as `126B`. Digits in a font like that are unverified until checked against
+the image.
+
+**`region`, and why checking the image is cheap.** Image cost to a vision model scales with
+area. The whole 1294x1039 game window is roughly 1,500+ tokens to look at; its 370x102
+number panel is roughly 50, and read perfectly by eye. So the pattern that works is: OCR the
+window for labels and layout, then `region=[x0,y0,x1,y1]` on just the numbers and look at
+that small saved image.
+
+**Which window.** `title` follows the same rule as every other tool; see "Which window a title means" below.
+
+Tested: whole window, region, region too short, region outside the window, missing window,
+and a minimized stand-in window (a throwaway Windows Forms window, not anything real).
 
 ## Real bugs found and fixed during testing (2026-08-24)
 
@@ -239,6 +280,29 @@ By default the label is the session's working-folder name. To use short names in
 `callers.example.json` to `callers.json` beside `server.py` and map folder names to labels
 (and optionally colours). `callers.json` is gitignored: it is a list of your own projects,
 which is private configuration, not code.
+
+## Which window a title means (2026-09-28)
+
+Every tool finds its window by `title`. It used to take the **first** window whose title
+*contained* the text, in stacking order, with no check for a second match. So `"MyGame"`
+picked a chat window titled "MyGame research summary" over the game window titled
+exactly "MyGame" (found in real use, 2026-09-26). A read then
+silently describes the wrong window, and a click or type could act in it.
+
+Now all six tools share one rule:
+- **an exact title wins** (ignoring case, repeated spaces and invisible characters like the
+  U+200B Edge hides in its titles);
+- otherwise **one** partial match is used;
+- **several matches, or two windows with the same exact title, return a list and pick nothing.**
+  Pass more of the title.
+
+Tested against throwaway Windows Forms windows, 15/15. Two of those checks were built to fail:
+- the old code, given an ambiguous title, silently picked one;
+- the new code, given the same title, refused, and `click_element` pressed nothing (the window's
+  own counter stayed at 0).
+
+A real window on the test machine also contained "research summary", and the tool listed both
+instead of picking one.
 
 ## Known limitations
 
