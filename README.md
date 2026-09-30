@@ -57,6 +57,102 @@ Replace `C:\path\to\uia-reader` with wherever you cloned this repo.
   pixels** with Windows' built-in OCR, for windows that expose nothing to UI Automation
   (games, canvases). Read-only. Returns `(x,y) text` lines in window pixels and saves the
   captured image so a caller can check a value or look at icons. See below.
+- `click_window_point(title, x, y, method="message", show_cursor=True, wake=True)` — click a **point**
+  in a window that has no controls, in the same window-pixel frame as `ocr_window`. Sends
+  exactly one click, then reports whether the screen changed. See below.
+- `press_key(title, key)` — press one key in a window without focusing it (space, enter,
+  esc, 0-9, a-z, arrows, f1-f12...). Games often print a key hint on each button.
+- `drag_window_point(title, x, y, dx, dy, steps=12)` — drag with the real mouse, for lists and
+  maps in the same kind of window. Same protections as a borrowed click, plus it lets go the
+  moment the user moves the mouse. See below.
+
+## Clicking and pressing keys in a window with no controls (2026-09-29)
+
+Added so a session could play a Unity game **without taking over the user's
+screen**. Read the button's label with `ocr_window` first: in a game there is no undo, and a
+"?" button whose hint said "End" ended a run.
+
+**Unity ignores input until it's told it's active.** Posted keys and clicks did nothing at
+first. Sending `WM_NCACTIVATE`, `WM_ACTIVATEAPP`, `WM_ACTIVATE` and `WM_SETFOCUS` first (as
+messages only; nothing comes to the front) made keys and ordinary buttons work.
+
+**Two click methods, because some controls read the real cursor.** `method="message"` (the
+default) posts the click and never touches the mouse. It worked for ordinary buttons, but the
+game's scrolling-list items, skill-slot targets and upgrade-board tiles ignored it.
+`method="mouse"` borrows the real pointer for about 0.1 s, clicks, then puts the pointer and
+the user's foreground window back. It waits until the mouse has been still, with no button
+held, for 0.3 s, and refuses after 3 s: a borrow that landed during the user's own click
+scrolled the game's board away. Some buttons ignored both methods (a confirm dialog); its key
+hint (Space) worked, so prefer `press_key` whenever a button shows one.
+
+**A real click lands in whatever is on top, not in the window it was aimed at.** So before
+borrowing the pointer, `method="mouse"` checks which window is on top at that spot. If anything
+else covers the target there (the Claude app, a browser with a bank open), or the target is
+minimized, it refuses and the pointer never moves. It checks before waiting for the mouse to be
+idle, and again just before clicking. Added 2026-09-30 in review, because the first version
+would have clicked into whatever covered the game. Tested on stand-in windows: a covered spot
+was refused, neither window was pressed, and the pointer-move function was called 0 times (the
+calls were recorded, not performed). The ghost marker, which is click-through, doesn't count as a
+cover. A real borrowed click on an uncovered spot wasn't re-run, because it would move the user's
+pointer.
+
+**A synthetic touch is not a separate pointer (tested 2026-09-30).** Windows can create its own
+touch device (`CreateSyntheticPointerDevice` + `InjectSyntheticPointerInput`), which looked like a
+way to click without borrowing the mouse. On throwaway windows it pressed the target once, but
+**Windows moved the real cursor to the touch point and left it there**, and **brought the touched
+window to the front**. That's worse than `method="mouse"`, which waits for the mouse to be idle and
+puts both the pointer and the foreground window back. Not built. Don't retry it expecting a second
+pointer.
+
+**Wake the window before a real click, too (2026-09-30).** The activation messages above were
+only sent for message clicks. Watching a session play showed Unity also ignores a REAL mouse
+click while it thinks it's in the background: four clicks on a world-map icon in a row did
+nothing, then the session sent the activation messages first and the next click opened the
+page. So `click_window_point` now takes `wake=True` (the default) and sends them before either
+kind of click. Set it False only for a window that misbehaves when told it's active. What the
+stand-in tests can show is that the messages are sent (once with `wake=True`, never with
+False); they can't reproduce Unity's timing, so the evidence that it fixes the game is the
+session's own before-and-after.
+
+**Dragging (2026-09-30).** `drag_window_point` replaces the drag the game session had written
+for itself, which moved the pointer with no cover check and no way to notice the user. It only
+uses the real mouse (the game's lists ignored message input and the wheel alike), waits for the
+mouse to be idle, refuses if another window covers the start, middle or end of the path, wakes
+the window, and puts the pointer and foreground window back. **If the user moves the mouse
+mid-drag, it releases the button at once** and says `STOPPED PART-WAY`, and it never retries: a
+partial drag has already moved something. Tested on a stand-in pad that records every mouse
+down, move and up: one down, one up, exact start and end points; an interrupted drag released
+at step 4 of 12 with exactly one press; a covered end point was refused with the pointer moved
+0 times.
+
+**"Screen changed" is a hint, not proof.** All three tools re-capture for 1.5 s and compare
+frames. A click can land with no visible change, and an animation can change the screen with no
+click, so read the screen again before retrying.
+
+**The change check was rebuilt (2026-09-30), because the game animates on its own.** The old
+check averaged the difference over the whole window. Measured on the game sitting idle,
+the screen pulses by 25-45 levels over about 25,000 pixels roughly once a second, and that
+came close to the old threshold. A stand-in with a pulsing panel proved it: the old rule called
+a click on empty space a change. The new check:
+- ignores anything that was already moving in a second capture taken 0.1 s before the action;
+- counts only strong changes (a colour channel moved by more than 60 of 255);
+- confirms on size (0.1% of the window, at least 300 pixels, or 150 near the click), or on a
+  smaller change that holds still for three looks in a row (a counter's digit is ~110 pixels);
+- says how many pixels changed and where, so the caller can tell whether it was the expected
+  effect or something elsewhere.
+It leans towards "not confirmed", because a false "changed" would hide a missed click. On the
+idle game, 36 trials of 1.5 s with no action nearby: each rule fired once, on the same trial.
+The old rule could not do the stand-in's empty-space test without a false "changed"; the new
+one passes it (17/17 stand-in tests, including that one).
+
+**Message clicks reach the window, not the controls inside it.** In a Windows Forms stand-in,
+a message click aimed at a button went to the form underneath; the button never saw it. That's
+fine for a Unity game, which is one window, but in an ordinary app use `click_element` or
+`method="mouse"` for a child control.
+
+Tested live on the game: message clicks and keys on ordinary buttons, mouse clicks on list
+items, slot targets and board tiles, 15 mouse clicks in one session (1 ignored, the confirm
+dialog above), and the idle check with the mouse at rest.
 
 ## OCR for windows that expose nothing (2026-09-26)
 

@@ -1065,5 +1065,459 @@ async def ocr_window(title: str, region: list[int] = None, save_image: bool = Tr
             "Verify any value that matters against the image.")
 
 
+# --- acting in windows with no UI Automation controls (games, canvases) ------------------
+#
+# Built on 2026-09-29 with a Claude session playing a Unity game in the background:
+#  - Keys and clicks sent as window messages are IGNORED until the window is told it is
+#    active (WM_NCACTIVATE / WM_ACTIVATEAPP / WM_ACTIVATE / WM_SETFOCUS, sent, not by making
+#    it the foreground window). After that, keys and ordinary buttons respond.
+#  - Items inside that game's scrolling lists ignored message clicks every way tried (posted,
+#    sent, hover first, arrow keys): it reads the real cursor there. method="mouse" covers
+#    that by borrowing the pointer for ~0.1 s and putting it back.
+#  - A bottom-right "?" whose key hint was "End" ended the player's run: in a game, read the
+#    label (ocr_window) before pressing anything.
+
+_VK = {"space": 0x20, "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09,
+       "backspace": 0x08, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+       "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "delete": 0x2E,
+       **{str(i): 0x30 + i for i in range(10)},
+       **{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"},
+       **{f"f{i}": 0x6F + i for i in range(1, 13)}}
+
+
+def _tell_active(hwnd):
+    import ctypes
+    u = ctypes.windll.user32
+    u.SendMessageW.argtypes = (ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+    for msg, wp in ((0x0086, 1), (0x001C, 1), (0x0006, 1), (0x0007, 0)):
+        u.SendMessageW(hwnd, msg, wp, 0)
+    time.sleep(0.15)
+
+
+def _client_offset(hwnd):
+    """Window-pixel position of the client area's top-left (title bar + border)."""
+    import ctypes
+    import ctypes.wintypes as W
+    u = ctypes.windll.user32
+    r, p = W.RECT(), W.POINT(0, 0)
+    u.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(r))
+    u.ClientToScreen(ctypes.c_void_p(hwnd), ctypes.byref(p))
+    return p.x - r.left, p.y - r.top, r.left, r.top
+
+
+def _change_map(a, b, thresh):
+    """1-bit-ish 'L' image: 255 where any colour channel moved by more than `thresh`."""
+    from PIL import ImageChops
+    r, g, bl = ImageChops.difference(a.convert("RGB"), b.convert("RGB")).split()
+    return ImageChops.lighter(ImageChops.lighter(r, g), bl).point(lambda v: 255 if v > thresh else 0)
+
+
+def _baseline(hwnd, before):
+    """A mask of what was already moving before the action, from a second capture ~0.1 s on.
+
+    Games animate while idle. One Unity game's screen pulses by 25-45 levels over ~25,000
+    pixels about once a second (measured 2026-09-30), which the old whole-window average came
+    close to calling a change. Anything moving here is ignored when checking for a change.
+    """
+    from PIL import ImageFilter
+    time.sleep(0.1)
+    again, _ = _capture_window(hwnd)
+    if again is None or again.size != before.size:
+        return None
+    return _change_map(before, again, 24).filter(ImageFilter.MaxFilter(9))
+
+
+def _wait_for_change(hwnd, before, box, timeout=1.5, noise=None):
+    """Poll until the window visibly changes. Returns (pixels changed, bbox) or None.
+
+    Counts only strong changes (a channel moved by more than 60 of 255) outside `noise`, so a
+    slow pulse or fade doesn't count; that is measured at no more than ~350 pixels in the game
+    above. A change is confirmed by either:
+      - size: max(300, 0.1% of the window) such pixels anywhere, or 150 inside `box` (the
+        area around the action); or
+      - persistence: at least 60 changed pixels that hold still across three looks in a row
+        (~0.3 s). A digit changing in a counter is ~110 pixels, too small for the size rule,
+        but it stays; the game's idle flicker peaked at ~130 pixels and never held.
+    Measured on the idle game, 36 trials of 1.5 s: each rule fired once, on the same trial.
+    Biased towards "not confirmed": a false "changed" would hide a missed click, a false "not
+    confirmed" only costs a look.
+    """
+    from PIL import ImageChops
+    area = before.width * before.height
+    need = max(300, area // 1000)
+    prev, held = None, 0
+    end = time.time() + timeout
+    while time.time() < end:
+        time.sleep(0.15)
+        after, _ = _capture_window(hwnd)
+        if after is None or after.size != before.size:
+            continue
+        m = _change_map(before, after, 60)
+        if noise is not None:
+            m = ImageChops.subtract(m, noise)
+        total = m.histogram()[255]
+        local = m.crop(box).histogram()[255] if box else 0
+        if total >= need or local >= 150:
+            return total, m.getbbox()
+        if prev is not None:
+            prev_m, prev_after = prev
+            # changed now AND last time, and the same between the two looks
+            steady = ImageChops.subtract(ImageChops.multiply(m, prev_m), _change_map(prev_after, after, 24))
+            held = held + 1 if steady.histogram()[255] >= 60 else 0
+            if held >= 2:
+                return steady.histogram()[255], steady.getbbox()
+        prev = (m, after)
+    return None
+
+
+def _change_note(change):
+    n, (l, t, r, b) = change
+    return f"the screen changed ({n} pixels, within ({l},{t})-({r},{b}))"
+
+
+def _window_at_screen_point(sx, sy):
+    """The top-level window a real click at screen point (sx, sy) would land in, or None.
+
+    A real click goes to whatever is on top at that spot, not to the window it was aimed at.
+    Hit testing skips click-through windows, so the ghost marker doesn't count.
+    """
+    import ctypes
+    import ctypes.wintypes as W
+    u = ctypes.windll.user32
+    u.WindowFromPoint.restype = W.HWND
+    u.WindowFromPoint.argtypes = (W.POINT,)
+    u.GetAncestor.restype = W.HWND
+    u.GetAncestor.argtypes = (W.HWND, W.UINT)
+    hit = u.WindowFromPoint(W.POINT(int(sx), int(sy)))
+    return u.GetAncestor(hit, 2) if hit else None  # GA_ROOT
+
+
+def _mouse_idle(still=0.3, timeout=3.0):
+    """True once the pointer has stayed put, with no button held, for `still` seconds."""
+    import ctypes
+    u = ctypes.windll.user32
+    end = time.time() + timeout
+    last, since = _cursor_pos(), time.time()
+    while time.time() < end:
+        time.sleep(0.05)
+        pos = _cursor_pos()
+        held = u.GetAsyncKeyState(0x01) & 0x8000 or u.GetAsyncKeyState(0x02) & 0x8000
+        if pos != last or held:
+            last, since = pos, time.time()
+        elif time.time() - since >= still:
+            return True
+    return False
+
+
+def _real_mouse_refusal(win, hwnd, points, wl, wt, verb):
+    """Why a real-pointer action at these window points would land somewhere else, or None.
+
+    A real click goes to whatever is on top at that spot. If anything covers the target there
+    (the Claude app, a browser with a bank open), refuse rather than act in it.
+    """
+    import ctypes
+    if ctypes.windll.user32.IsIconic(ctypes.c_void_p(hwnd)):
+        return f"{win.window_text()!r} is minimized, so nothing was {verb}."
+    for x, y in points:
+        on_top = _window_at_screen_point(wl + int(x), wt + int(y))
+        if on_top and int(on_top) == int(hwnd):
+            continue
+        try:
+            cover = Desktop(backend="uia").window(handle=on_top).window_text() if on_top else ""
+        except Exception:
+            cover = ""
+        return (f"Another window ({cover!r}) covers {win.window_text()!r} at ({x},{y}), so the real "
+                f"mouse would land in it. Nothing was {verb} and your mouse was not moved. "
+                f"Uncover the spot, or use method=\"message\" where the tool offers it.")
+    return None
+
+
+class _PointTarget:
+    """Just enough of a pywinauto wrapper for the ghost marker to point at a screen spot."""
+    def __init__(self, sx, sy):
+        import types
+        self._r = types.SimpleNamespace(left=sx - 1, right=sx + 1, top=sy - 1, bottom=sy + 1)
+
+    def rectangle(self):
+        return self._r
+
+
+@mcp.tool()
+def click_window_point(
+    title: str,
+    x: int,
+    y: int,
+    method: str = "message",
+    show_cursor: bool = True,
+    wake: bool = True,
+    caller: str = None,
+    allow_other_window: bool = False,
+    allow_other_session: bool = False,
+) -> str:
+    """Click at a POINT in a window that exposes no controls (games, canvases) -- by default
+    WITHOUT the user's mouse.
+
+    x, y are WINDOW pixels: the same frame as ocr_window's output and saved image, so read the
+    screen with ocr_window, find the button's label, and click at its position. Read labels
+    first: in a game there is no undo (a "?" button hinted "End" ended a run, 2026-09-29).
+
+    method="message" (default): tells the window it is active (window messages only -- nothing
+    is brought to the front) and sends the click as window messages. The user's pointer and
+    foreground window are untouched. Works for keys and ordinary buttons in a Unity game.
+    method="mouse": borrows the real pointer for ~0.1 s -- moves it to the point, clicks, puts
+    it back, and restores the window the user was in. For controls that read the real cursor
+    (that game's scrolling-list items ignored every message-based click).
+
+    wake=True (default): before either kind of click, tell the window it is active (window
+    messages only, nothing brought to the front). A Unity game ignored REAL mouse clicks while
+    it thought it was in the background: four in a row missed until this was sent, then the
+    next one landed (a Unity game, 2026-09-30). Set False only for a window that misbehaves
+    when told it is active.
+
+    The click is sent EXACTLY ONCE, then the window is re-captured to see whether the screen
+    changed; the result says how much changed and where, so you can tell whether it was the
+    effect you expected. Animation already running before the click is ignored. "Not
+    confirmed" does not mean it failed -- a click can land with no visible change -- so check
+    with ocr_window before choosing to click again or switch method.
+
+    Same scope rules as click_element: another app's window needs allow_other_window=True,
+    another Claude window allow_other_session=True.
+    """
+    import ctypes
+    win, err = _locate_window(title)
+    if win is None:
+        return err
+    who = _caller_label(caller)
+    refusal = _scope_refusal(win, title, who, allow_other_window, allow_other_session, "clicked")
+    if refusal:
+        return refusal
+    if method not in ("message", "mouse"):
+        return 'method must be "message" or "mouse". Nothing was clicked.'
+
+    hwnd = win.handle
+    before, how = _capture_window(hwnd)
+    if before is None:
+        return f"Could not capture {win.window_text()!r} ({how}). Nothing was clicked."
+    if not (0 <= x < before.width and 0 <= y < before.height):
+        return (f"({x},{y}) is outside the window, which is {before.width}x{before.height} "
+                f"window pixels. Nothing was clicked.")
+    cx0, cy0, wl, wt = _client_offset(hwnd)
+    cx, cy = int(x) - cx0, int(y) - cy0
+    noise = _baseline(hwnd, before)
+    if show_cursor:
+        wait = _show_ghost(_PointTarget(wl + int(x), wt + int(y)), who)
+        if wait:
+            time.sleep(wait)
+
+    u = ctypes.windll.user32
+    u.PostMessageW.argtypes = (ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+    if method == "message":
+        if wake:
+            _tell_active(hwnd)
+        lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+        u.PostMessageW(hwnd, 0x0200, 0, lp)   # WM_MOUSEMOVE
+        time.sleep(0.05)
+        u.PostMessageW(hwnd, 0x0201, 1, lp)   # WM_LBUTTONDOWN
+        time.sleep(0.08)
+        u.PostMessageW(hwnd, 0x0202, 0, lp)   # WM_LBUTTONUP
+        note = "Your mouse was not touched."
+    else:
+        # Checked before waiting for the mouse, and again just before the click.
+        def blocked():
+            return _real_mouse_refusal(win, hwnd, [(x, y)], wl, wt, "clicked")
+        reason = blocked()
+        if reason:
+            return reason
+        # Borrow the pointer only while the user isn't using it: a borrow that landed mid-way
+        # through the user's own click scrolled a game's board away (2026-09-29).
+        if not _mouse_idle():
+            return (f"The mouse is in use (it moved or a button was held within the last 3 s), so "
+                    f"nothing was clicked at ({x},{y}) in {win.window_text()!r}. Try again when "
+                    f"the user's hand is off the mouse, or use method=\"message\".")
+        reason = blocked()
+        if reason:
+            return reason
+        if wake:
+            _tell_active(hwnd)
+        prev_pos, prev_fg = _cursor_pos(), u.GetForegroundWindow()
+        try:
+            _set_cursor_pos((wl + int(x), wt + int(y)))
+            time.sleep(0.03)
+            u.mouse_event(0x0002, 0, 0, 0, 0)  # left down
+            time.sleep(0.05)
+            u.mouse_event(0x0004, 0, 0, 0, 0)  # left up
+            time.sleep(0.03)
+        finally:
+            _set_cursor_pos(prev_pos)
+            if prev_fg and prev_fg != hwnd:
+                u.SetForegroundWindow(prev_fg)
+        note = f"Your pointer was borrowed for ~0.1 s and returned to {prev_pos}."
+
+    box = (max(0, x - 80), max(0, y - 80), min(before.width, x + 80), min(before.height, y + 80))
+    change = _wait_for_change(hwnd, before, box, noise=noise)
+    if change:
+        return f"Clicked ({x},{y}) in {win.window_text()!r} via {method} -- {_change_note(change)}. {note}"
+    return (f"Sent ONE {method} click at ({x},{y}) in {win.window_text()!r}, but the screen did not "
+            f"visibly change within 1.5 s. {note} Check with ocr_window before clicking again: a "
+            f"click can land with no visible change. If this is a control that reads the real "
+            f"cursor (e.g. a game's scrolling-list item), method=\"mouse\" is the fallback.")
+
+
+@mcp.tool()
+def drag_window_point(
+    title: str,
+    x: int,
+    y: int,
+    dx: int,
+    dy: int,
+    steps: int = 12,
+    wake: bool = True,
+    show_cursor: bool = True,
+    caller: str = None,
+    allow_other_window: bool = False,
+    allow_other_session: bool = False,
+) -> str:
+    """Drag with the REAL mouse from window point (x, y) by (dx, dy) -- for scrolling lists and
+    maps in windows with no controls (games, canvases). A negative dy drags content up, which
+    scrolls a list down. x, y are window pixels, the same frame as ocr_window and
+    click_window_point.
+
+    There is no message-only drag: the game lists this was built for ignored message input
+    and the mouse wheel alike. So this borrows the pointer, with the same protections as
+    click_window_point's method="mouse": it waits until the user's hand is off the mouse,
+    refuses if another window covers the start, middle or end of the path, tells the window
+    it is active first (wake=True), and always puts the pointer and the foreground window back.
+
+    If the user moves the mouse DURING the drag, the button is released at once and the drag
+    stops part-way; the result says so. It is never retried: a partial drag has already moved
+    things, so read the screen before doing anything else.
+
+    The drag is done ONCE, then the window is re-captured to report whether (and where) the
+    screen changed, ignoring animation that was already running.
+    """
+    import ctypes
+    win, err = _locate_window(title)
+    if win is None:
+        return err
+    who = _caller_label(caller)
+    refusal = _scope_refusal(win, title, who, allow_other_window, allow_other_session, "dragged")
+    if refusal:
+        return refusal
+    steps = max(1, min(int(steps), 200))
+    hwnd = win.handle
+    before, how = _capture_window(hwnd)
+    if before is None:
+        return f"Could not capture {win.window_text()!r} ({how}). Nothing was dragged."
+    x, y, dx, dy = int(x), int(y), int(dx), int(dy)
+    ex, ey = x + dx, y + dy
+    for px, py in ((x, y), (ex, ey)):
+        if not (0 <= px < before.width and 0 <= py < before.height):
+            return (f"The drag from ({x},{y}) to ({ex},{ey}) leaves the window, which is "
+                    f"{before.width}x{before.height} window pixels. Nothing was dragged.")
+    _, _, wl, wt = _client_offset(hwnd)
+    path = [(x, y), (x + dx // 2, y + dy // 2), (ex, ey)]
+
+    def blocked():
+        return _real_mouse_refusal(win, hwnd, path, wl, wt, "dragged")
+    reason = blocked()
+    if reason:
+        return reason
+    noise = _baseline(hwnd, before)
+    if show_cursor:
+        wait = _show_ghost(_PointTarget(wl + x, wt + y), who)
+        if wait:
+            time.sleep(wait)
+    if not _mouse_idle():
+        return (f"The mouse is in use (it moved or a button was held within the last 3 s), so "
+                f"nothing was dragged in {win.window_text()!r}. Try again when the user's hand "
+                f"is off the mouse.")
+    reason = blocked()
+    if reason:
+        return reason
+    if wake:
+        _tell_active(hwnd)
+
+    u = ctypes.windll.user32
+    prev_pos, prev_fg = _cursor_pos(), u.GetForegroundWindow()
+    down, stopped_at = False, None
+    try:
+        _set_cursor_pos((wl + x, wt + y))
+        time.sleep(0.03)
+        u.mouse_event(0x0002, 0, 0, 0, 0)  # left down
+        down = True
+        for i in range(1, steps + 1):
+            time.sleep(0.015)
+            want = (wl + x + dx * i // steps, wt + y + dy * i // steps)
+            _set_cursor_pos(want)
+            got = _cursor_pos()
+            if got != want:        # the user moved the mouse: give it back now
+                stopped_at = i
+                break
+        if stopped_at is None:
+            time.sleep(0.12)       # hold still before release, so a list doesn't fling
+    finally:
+        if down:
+            u.mouse_event(0x0004, 0, 0, 0, 0)  # left up
+            time.sleep(0.03)
+        _set_cursor_pos(prev_pos)
+        if prev_fg and prev_fg != hwnd:
+            u.SetForegroundWindow(prev_fg)
+    note = f"Your pointer was borrowed for ~{0.2 + steps * 0.015:.1f} s and returned to {prev_pos}."
+    if stopped_at is not None:
+        return (f"STOPPED PART-WAY: the mouse moved during the drag, so the button was released at "
+                f"step {stopped_at} of {steps} (from ({x},{y}) towards ({ex},{ey})) in "
+                f"{win.window_text()!r}. {note} Something may already have moved -- read the "
+                f"screen with ocr_window before doing anything else. Not retried.")
+    change = _wait_for_change(hwnd, before, None, noise=noise)
+    if change:
+        return (f"Dragged ({x},{y}) -> ({ex},{ey}) in {win.window_text()!r} -- "
+                f"{_change_note(change)}. {note}")
+    return (f"Dragged ONCE from ({x},{y}) to ({ex},{ey}) in {win.window_text()!r}, but the screen "
+            f"did not visibly change within 1.5 s. {note} The list may already be at its end, or "
+            f"the drag missed -- check with ocr_window before dragging again.")
+
+
+@mcp.tool()
+def press_key(
+    title: str,
+    key: str,
+    caller: str = None,
+    allow_other_window: bool = False,
+    allow_other_session: bool = False,
+) -> str:
+    """Press ONE key in a window WITHOUT focusing it or touching the user's keyboard focus --
+    for games and other windows with no UI Automation controls. Many games print a key hint
+    on each button (Space, 1-5, A/D...); this presses those in the background.
+
+    key: space, enter, esc, tab, backspace, home, end, pageup, pagedown, left/up/right/down,
+    delete, 0-9, a-z, f1-f12. The window is told it is active first (window messages only);
+    without that, a Unity game ignored every key. Same scope rules as click_element.
+    """
+    import ctypes
+    vk = _VK.get((key or "").strip().lower())
+    if vk is None:
+        return f"Unknown key {key!r}. Known: {', '.join(sorted(_VK))}. Nothing was pressed."
+    win, err = _locate_window(title)
+    if win is None:
+        return err
+    who = _caller_label(caller)
+    refusal = _scope_refusal(win, title, who, allow_other_window, allow_other_session, "pressed")
+    if refusal:
+        return refusal
+    hwnd = win.handle
+    before, _ = _capture_window(hwnd)
+    noise = _baseline(hwnd, before) if before is not None else None
+    u = ctypes.windll.user32
+    u.PostMessageW.argtypes = (ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+    _tell_active(hwnd)
+    u.PostMessageW(hwnd, 0x0100, vk, 0)            # WM_KEYDOWN
+    time.sleep(0.06)
+    u.PostMessageW(hwnd, 0x0101, vk, 0xC0000001)   # WM_KEYUP
+    change = _wait_for_change(hwnd, before, None, noise=noise) if before is not None else None
+    return (f"Pressed {key!r} in {win.window_text()!r} "
+            f"({_change_note(change) if change else 'no visible change within 1.5 s -- check with ocr_window'}). "
+            f"The user's keyboard focus was not touched.")
+
+
 if __name__ == "__main__":
     mcp.run()
