@@ -1065,6 +1065,240 @@ async def ocr_window(title: str, region: list[int] = None, save_image: bool = Tr
             "Verify any value that matters against the image.")
 
 
+# --- reading numbers in a game's own font -------------------------------------------------
+#
+# Windows OCR is built for ordinary text. On a pixel font it misreads exactly what matters:
+# "+38%" came back as "+383:", "+50" was missed, and slashed zeros read as 8 or 0 at random
+# (a Unity game, 2026-09-26 to 09-29). A game draws each digit identically every time, so
+# matching glyph shapes against ones seen before is far more reliable: learn_digits stores
+# what each character looks like, read_digits compares against that. It never guesses: a
+# glyph that doesn't clearly match one character comes back as "?".
+
+_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+_MAX_SAMPLES = 12
+
+
+def _font_path(font):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", font or ""):
+        raise ValueError("font must be 1-40 letters, digits, - or _")
+    return os.path.join(_FONT_DIR, font + ".json")
+
+
+def _load_font(font):
+    try:
+        with open(_font_path(font), encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {"chars": {}}
+
+
+def _ink_mask(crop, ink=None, tol=60):
+    """Boolean array: True where the region has ink.
+
+    ink=None: ink is whatever differs strongly from the background, taken as the median colour
+    of the region's border, so draw the region with a little margin around the number.
+    ink=[r, g, b]: ink is anything within `tol` of that colour, for numbers over busy art.
+    """
+    import numpy as np
+    a = np.asarray(crop.convert("RGB")).astype(int)
+    if ink:
+        return np.abs(a - np.array(ink[:3])).max(axis=2) <= tol
+    border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
+    bg = np.median(border, axis=0)
+    return np.abs(a - bg).max(axis=2) > tol
+
+
+def _segment_glyphs(mask, min_ink=3, min_w=3):
+    """[(x0, x1, y0, y1)] of each glyph, left to right: runs of columns that contain ink.
+
+    Runs narrower than min_w are dropped: the edge of an icon next to the number (a flame
+    beside a percentage, 2026-09-30) otherwise reads as an extra character. A run much wider
+    than the others is two or more characters touching ("85" came out as one 21-px blob), so
+    it is cut at its emptiest columns.
+    """
+    cols = mask.any(axis=0)
+    runs, start = [], None
+    for x, on in enumerate(list(cols) + [False]):
+        if on and start is None:
+            start = x
+        elif not on and start is not None:
+            runs.append((start, x))
+            start = None
+    runs = [(x0, x1) for x0, x1 in runs if x1 - x0 >= min_w and mask[:, x0:x1].sum() >= min_ink]
+    height = mask.any(axis=1).sum() or 1
+    widths = sorted(x1 - x0 for x0, x1 in runs if 0.3 * height <= x1 - x0 <= 0.9 * height)
+    typ = widths[-1] if widths else None   # the widest normal glyph: narrow 1s mustn't make a 4 look double
+    split = []
+    for x0, x1 in runs:
+        w = x1 - x0
+        if typ and w > 1.6 * typ:
+            k = max(2, round(w / typ))
+            ink = mask[:, x0:x1].sum(axis=0)
+            cuts, prev = [], 0
+            for j in range(1, k):
+                aim = round(j * w / k)
+                lo, hi = max(prev + 2, aim - 2), min(w - 2, aim + 3)
+                c = min(range(lo, hi), key=lambda c: ink[c]) if lo < hi else aim
+                cuts.append(c)
+                prev = c
+            edges = [0] + cuts + [w]
+            split += [(x0 + edges[i], x0 + edges[i + 1]) for i in range(k)]
+        else:
+            split.append((x0, x1))
+    out = []
+    for x0, x1 in split:
+        rows = mask[:, x0:x1].any(axis=1).nonzero()[0]
+        if len(rows):
+            out.append((x0, x1, int(rows[0]), int(rows[-1]) + 1))
+    return out
+
+
+def _glyph_bits(mask, box):
+    x0, x1, y0, y1 = box
+    return ["".join("1" if v else "0" for v in row) for row in mask[y0:y1, x0:x1]]
+
+
+def _overlap(a, b):
+    """Best pixel overlap (intersection over union) of two glyph bitmaps, allowing a 1-pixel
+    shift either way. Only pixels with ink count, so the few pixels that separate an 8 from a
+    slashed 0 aren't drowned out by background the two share (the first version compared
+    every pixel and could not tell them apart)."""
+    import numpy as np
+    A0 = np.array([[c == "1" for c in r] for r in a], bool)
+    B0 = np.array([[c == "1" for c in r] for r in b], bool)
+    if abs(A0.shape[0] - B0.shape[0]) > 2 or abs(A0.shape[1] - B0.shape[1]) > 2:
+        return 0.0
+    H, W = max(A0.shape[0], B0.shape[0]) + 2, max(A0.shape[1], B0.shape[1]) + 2
+    A = np.zeros((H, W), bool)
+    A[1:1 + A0.shape[0], 1:1 + A0.shape[1]] = A0
+    best = 0.0
+    for dy in range(H - B0.shape[0] + 1):
+        for dx in range(W - B0.shape[1] + 1):
+            B = np.zeros((H, W), bool)
+            B[dy:dy + B0.shape[0], dx:dx + B0.shape[1]] = B0
+            u = (A | B).sum()
+            best = max(best, (A & B).sum() / u if u else 0.0)
+    return float(best)
+
+
+def _classify_glyph(bits, font, cutoff, margin):
+    """(char, score, runner-up char, runner-up score); char is "?" unless the best match is
+    at least `cutoff` AND beats every other character by at least `margin`."""
+    best = {ch: max(_overlap(bits, s["bits"]) for s in samples)
+            for ch, samples in font["chars"].items() if samples}
+    ranked = sorted(best.items(), key=lambda kv: -kv[1])
+    if not ranked:
+        return "?", 0.0, None, 0.0
+    ch, sc = ranked[0]
+    ch2, sc2 = ranked[1] if len(ranked) > 1 else (None, 0.0)
+    if sc < cutoff or sc - sc2 < margin:
+        return "?", sc, ch, sc2
+    return ch, sc, ch2, sc2
+
+
+def _digits_learn_image(img, region, text, font, ink=None):
+    x0, y0, x1, y1 = [int(v) for v in region]
+    crop = img.crop((x0, y0, x1, y1))
+    mask = _ink_mask(crop, ink)
+    boxes = _segment_glyphs(mask)
+    chars = [c for c in text if not c.isspace()]
+    if len(boxes) != len(chars):
+        return False, (f"Found {len(boxes)} glyphs but {text!r} has {len(chars)} characters, so nothing "
+                       f"was learned. Adjust the region (a small margin around the number, nothing "
+                       f"else inside), or pass ink=[r,g,b] if the background is busy.")
+    data = _load_font(font)
+    for ch, b in zip(chars, boxes):
+        samples = data["chars"].setdefault(ch, [])
+        samples.append({"bits": _glyph_bits(mask, b)})
+        del samples[:-_MAX_SAMPLES]            # keep the most recent samples of each character
+    os.makedirs(_FONT_DIR, exist_ok=True)
+    with open(_font_path(font), "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    return True, (f"Learned {len(chars)} glyphs ({''.join(chars)}) into font {font!r}. It now knows: "
+                  f"{''.join(sorted(data['chars']))}.")
+
+
+def _digits_read_image(img, region, font, ink=None, cutoff=0.7, margin=0.05):
+    """(text, [(char, score, runner-up, runner-up score, box)]) -- '?' for any unclear glyph."""
+    x0, y0, x1, y1 = [int(v) for v in region]
+    data = _load_font(font)
+    mask = _ink_mask(img.crop((x0, y0, x1, y1)), ink)
+    boxes = _segment_glyphs(mask)
+    heights = sorted(b[3] - b[2] for b in boxes) or [1]
+    gap_space = 0.5 * heights[len(heights) // 2]
+    text, detail, prev_x1 = "", [], None
+    for b in boxes:
+        if prev_x1 is not None and b[0] - prev_x1 > gap_space:
+            text += " "
+        ch, sc, ch2, sc2 = _classify_glyph(_glyph_bits(mask, b), data, cutoff, margin)
+        text += ch
+        detail.append((ch, sc, ch2, sc2, (b[0] + x0, b[2] + y0, b[1] + x0, b[3] + y0)))
+        prev_x1 = b[1]
+    return text, detail
+
+
+@mcp.tool()
+def learn_digits(title: str, region: list[int], text: str, font: str = "default",
+                 ink: list[int] = None) -> str:
+    """Teach read_digits what a font's characters look like, from a number on screen whose
+    value you KNOW (read it yourself from the saved image, don't trust OCR for it).
+
+    region: [x0, y0, x1, y1] in window pixels (the frame ocr_window uses), a small margin
+    around the number and nothing else. text: exactly what it shows, e.g. "2100", "+38%",
+    "3F / 8F" (spaces are ignored). font: a name for this font, e.g. "mygame_header"; learned
+    shapes are saved in fonts/<font>.json next to this server. ink: [r,g,b] of the number's
+    colour when the background behind it is busy.
+
+    Teach each character at least once, ideally from two or three different screens. It
+    refuses if the number of shapes found doesn't match the text, rather than mislabel them.
+    Read-only on the window.
+    """
+    win, err = _locate_window(title)
+    if win is None:
+        return err
+    img, how = _capture_window(win.handle)
+    if img is None:
+        return f"Could not capture {win.window_text()!r} ({how})."
+    try:
+        ok, msg = _digits_learn_image(img, region, text, font, ink)
+    except ValueError as e:
+        return str(e)
+    return msg
+
+
+@mcp.tool()
+def read_digits(title: str, region: list[int], font: str = "default", ink: list[int] = None) -> str:
+    """Read a number in a game's own font by matching each character against shapes taught
+    with learn_digits -- far more reliable than OCR on pixel fonts. Read-only.
+
+    Any character that doesn't clearly match one learned shape comes back as "?" with its two
+    closest candidates, so a misread can't slip through as a real number. When you see "?",
+    check the saved image and teach that character with learn_digits.
+    """
+    win, err = _locate_window(title)
+    if win is None:
+        return err
+    img, how = _capture_window(win.handle)
+    if img is None:
+        return f"Could not capture {win.window_text()!r} ({how})."
+    try:
+        data = _load_font(font)
+    except ValueError as e:
+        return str(e)
+    if not data["chars"]:
+        return f"Font {font!r} knows no characters yet. Teach it with learn_digits first."
+    text, detail = _digits_read_image(img, region, font, ink)
+    if not detail:
+        return f"No characters found in {region}. Check the region, or pass ink=[r,g,b]."
+    unsure = [f"#{i + 1} at {d[4][:2]}: closest {d[2]!r} ({d[1]:.2f}), too close to or too far from the rest"
+              for i, d in enumerate(detail) if d[0] == "?"]
+    lowest = min(d[1] for d in detail if d[0] != "?") if len(unsure) < len(detail) else 0
+    out = f"{text!r} ({len(detail)} characters, lowest match {lowest:.2f})"
+    if unsure:
+        out += ". NOT SURE of " + "; ".join(unsure) + ". Don't act on this number as read."
+    return out
+
+
 # --- acting in windows with no UI Automation controls (games, canvases) ------------------
 #
 # Built on 2026-09-29 with a Claude session playing a Unity game in the background:

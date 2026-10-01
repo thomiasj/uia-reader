@@ -65,6 +65,9 @@ Replace `C:\path\to\uia-reader` with wherever you cloned this repo.
 - `drag_window_point(title, x, y, dx, dy, steps=12)` — drag with the real mouse, for lists and
   maps in the same kind of window. Same protections as a borrowed click, plus it lets go the
   moment the user moves the mouse. See below.
+- `learn_digits(title, region, text, font="default", ink=None)` and `read_digits(title, region, font="default", ink=None)`
+  — read numbers in a game's own pixel font by matching character shapes taught from numbers
+  you know, instead of OCR. Anything unclear comes back as `?`. See below.
 
 ## Clicking and pressing keys in a window with no controls (2026-09-29)
 
@@ -153,6 +156,47 @@ fine for a Unity game, which is one window, but in an ordinary app use `click_el
 Tested live on the game: message clicks and keys on ordinary buttons, mouse clicks on list
 items, slot targets and board tiles, 15 mouse clicks in one session (1 ignored, the confirm
 dialog above), and the idle check with the mouse at rest.
+
+## Reading numbers in a game's own font (2026-09-30)
+
+Windows OCR is built for ordinary text, and a game's pixel font defeats it exactly where it
+matters: slashed zeros, a `%` sign, digits packed tight. `learn_digits` / `read_digits` match
+character **shapes** instead. A game draws each digit identically every time, so shapes taught
+once from numbers you know (read them yourself from the saved image) recognise it from then on.
+
+- **Teach:** `learn_digits(title, [x0, y0, x1, y1], "2100", font="mygame")`: a small margin
+  around the number, nothing else inside. It refuses if the number of shapes it finds doesn't
+  match the text, rather than mislabel them. Shapes are saved to `fonts/<font>.json` next to the
+  server (per-machine data, not in git). Teach each character from two or three screens.
+- **Read:** `read_digits(title, region, font="mygame")`: a character comes back only if its
+  best match is strong (pixel overlap at least 0.7) **and** beats every other character by at
+  least 0.05. Otherwise it's `?`, with its closest candidate, and the result says not to act on
+  the number as read.
+- **Busy backgrounds:** pass `ink=[r, g, b]`, the number's colour, to ignore everything else.
+  Thin slivers next to a number (the edge of an icon) are dropped, and a blob much wider than the
+  widest normal character is two characters touching and is cut at its emptiest columns.
+
+**Tested on one game's header numbers, from saved screenshots** (nothing sent to the game): taught
+from 6 screens, then tested on 11 others it had never seen, including red numbers beside a flame
+icon, a dimmed screen, and a `+` it was taught once:
+
+| On the same 44 unseen numbers | `read_digits` | Windows OCR |
+|---|---|---|
+| Read exactly right | 41 | 18 |
+| Read wrong, with no warning | **0** | **8** (e.g. 58500 as "58588", 50625 as "58625") |
+| Flagged `?` / read nothing | 3 flagged | 18 empty |
+
+The eight silent misreads are the reason for this tool: a plausible wrong number is worse than
+none. Then read live through the tool: 289, 28, 10350 and 179% (red, beside the flame), all
+exact.
+
+**What didn't work, and why the design is what it is.** The first version shrank each character
+to 12x16 and averaged the difference over every pixel. It never misread either, but it couldn't
+tell an 8 from a slashed 0: the shared outline drowned out the few pixels that differ, and
+comparing at other sizes didn't help. Comparing at full size by overlap of inked pixels only (a
+1-pixel shift allowed) is what fixed it. The splitter first judged "too wide" against the
+median width, which let the narrow 1s in "114" make its 4 look like two characters; it now
+compares against the widest normal character.
 
 ## OCR for windows that expose nothing (2026-09-26)
 
