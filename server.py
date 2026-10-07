@@ -1112,9 +1112,12 @@ def _segment_glyphs(mask, min_ink=3, min_w=3):
     """[(x0, x1, y0, y1)] of each glyph, left to right: runs of columns that contain ink.
 
     Runs narrower than min_w are dropped: the edge of an icon next to the number (a flame
-    beside a percentage, 2026-09-30) otherwise reads as an extra character. A run much wider
-    than the others is two or more characters touching ("85" came out as one 21-px blob), so
-    it is cut at its emptiest columns.
+    beside a percentage, 2026-09-30) otherwise reads as an extra character. The exception is a
+    narrow run that is plainly a stroke of the number itself: a "1" drawn 2 px wide used to
+    vanish with no "?", so 41 read as 4 and 17 as 7 (2026-10-05). Such a run is kept when it is
+    as tall as the digits, sits on their top and bottom rows, is mostly solid, and isn't cut by
+    the left or right edge of the region. A run much wider than the others is two or more
+    characters touching ("85" came out as one 21-px blob), so it is cut at its emptiest columns.
     """
     cols = mask.any(axis=0)
     runs, start = [], None
@@ -1124,7 +1127,39 @@ def _segment_glyphs(mask, min_ink=3, min_w=3):
         elif not on and start is not None:
             runs.append((start, x))
             start = None
-    runs = [(x0, x1) for x0, x1 in runs if x1 - x0 >= min_w and mask[:, x0:x1].sum() >= min_ink]
+
+    def rows_of(x0, x1):
+        r = mask[:, x0:x1].any(axis=1).nonzero()[0]
+        return (int(r[0]), int(r[-1]) + 1) if len(r) else (0, 0)
+
+    wide = [(x0, x1) for x0, x1 in runs if x1 - x0 >= min_w and mask[:, x0:x1].sum() >= min_ink]
+    spans = [rows_of(x0, x1) for x0, x1 in wide]
+    if spans:
+        # the tallest wide run stands for the digits: a "%" or "+" beside them is shorter
+        ref_top, ref_bot = max(spans, key=lambda s: s[1] - s[0])
+    kept = []
+    for x0, x1 in runs:
+        if (x0, x1) in wide:
+            # Art above or below the number (the corner of a skill icon over a uses count) is not
+            # part of it: drop a run that lies mostly outside the digits' rows. A "%", "+" or
+            # comma shares those rows, so it stays.
+            top, bot = rows_of(x0, x1)
+            inside = min(bot, ref_bot) - max(top, ref_top)
+            if inside >= 0.4 * (bot - top):
+                kept.append((x0, x1))
+            continue
+        if x1 - x0 >= min_w or x0 == 0 or x1 == mask.shape[1]:
+            continue                                      # too little ink, or cut by the region's edge
+        top, bot = rows_of(x0, x1)
+        h = bot - top
+        solid = mask[top:bot, x0:x1].any(axis=1).sum() >= 0.8 * h
+        if spans:
+            stroke = abs(top - ref_top) <= 1 and abs(bot - ref_bot) <= 1
+        else:
+            stroke = h >= 8                               # a number that is only "1": nothing to compare with
+        if h and solid and stroke:
+            kept.append((x0, x1))
+    runs = kept
     height = mask.any(axis=1).sum() or 1
     widths = sorted(x1 - x0 for x0, x1 in runs if 0.3 * height <= x1 - x0 <= 0.9 * height)
     typ = widths[-1] if widths else None   # the widest normal glyph: narrow 1s mustn't make a 4 look double
@@ -1218,22 +1253,35 @@ def _digits_learn_image(img, region, text, font, ink=None):
                   f"{''.join(sorted(data['chars']))}.")
 
 
-def _digits_read_image(img, region, font, ink=None, cutoff=0.7, margin=0.05):
-    """(text, [(char, score, runner-up, runner-up score, box)]) -- '?' for any unclear glyph."""
+def _digits_read_image(img, region, font, ink=None, cutoff=None, margin=0.05):
+    """(text, [(char, score, runner-up, runner-up score, box)]) -- '?' for any unclear glyph.
+
+    cutoff=None uses the font's own "cutoff" (0.7 when it has none). A font whose characters
+    are close needs a stricter one: in one game's font a 5 and a 6 share their whole lower half
+    and overlap at 0.71, while a true match never scored under 0.90 on held-out pictures, so
+    that font carries "cutoff": 0.8 in its JSON (2026-10-07)."""
     x0, y0, x1, y1 = [int(v) for v in region]
     data = _load_font(font)
+    if cutoff is None:
+        cutoff = float(data.get("cutoff", 0.7))
     mask = _ink_mask(img.crop((x0, y0, x1, y1)), ink)
     boxes = _segment_glyphs(mask)
     heights = sorted(b[3] - b[2] for b in boxes) or [1]
     gap_space = 0.5 * heights[len(heights) // 2]
+    # A thin "1" is a 2-px stroke in the middle of a cell as wide as any other digit, so the
+    # empty columns either side of it are part of the character, not a space: "19" came out as
+    # "1 9" (gap 7 px against a limit of 6), and a caller taking the last group would read 9.
+    # For measuring gaps only, a narrow glyph counts as wide as the widest one, centred.
+    typ_w = max((b[1] - b[0] for b in boxes), default=0)
     text, detail, prev_x1 = "", [], None
     for b in boxes:
-        if prev_x1 is not None and b[0] - prev_x1 > gap_space:
+        pad = (typ_w - (b[1] - b[0])) / 2 if b[1] - b[0] < 0.6 * typ_w else 0
+        if prev_x1 is not None and (b[0] - pad) - prev_x1 > gap_space:
             text += " "
         ch, sc, ch2, sc2 = _classify_glyph(_glyph_bits(mask, b), data, cutoff, margin)
         text += ch
         detail.append((ch, sc, ch2, sc2, (b[0] + x0, b[2] + y0, b[1] + x0, b[3] + y0)))
-        prev_x1 = b[1]
+        prev_x1 = b[1] + pad
     return text, detail
 
 

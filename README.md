@@ -171,10 +171,13 @@ once from numbers you know (read them yourself from the saved image) recognise i
 - **Read:** `read_digits(title, region, font="mygame")`: a character comes back only if its
   best match is strong (pixel overlap at least 0.7) **and** beats every other character by at
   least 0.05. Otherwise it's `?`, with its closest candidate, and the result says not to act on
-  the number as read.
+  the number as read. A font can set a stricter bar for itself: add `"cutoff": 0.8` at the top
+  level of its JSON file.
 - **Busy backgrounds:** pass `ink=[r, g, b]`, the number's colour, to ignore everything else.
-  Thin slivers next to a number (the edge of an icon) are dropped, and a blob much wider than the
-  widest normal character is two characters touching and is cut at its emptiest columns.
+  Thin slivers next to a number (the edge of an icon) are dropped, unless the sliver is plainly a
+  stroke of the number: as tall as the digits, on their rows, and not cut by the region's edge.
+  Art that lies mostly above or below the digits' rows is dropped too. A blob much wider than
+  the widest normal character is two characters touching and is cut at its emptiest columns.
 
 **Tested on one game's header numbers, from saved screenshots** (nothing sent to the game): taught
 from 6 screens, then tested on 11 others it had never seen, including red numbers beside a flame
@@ -189,6 +192,28 @@ icon, a dimmed screen, and a `+` it was taught once:
 The eight silent misreads are the reason for this tool: a plausible wrong number is worse than
 none. Then read live through the tool: 289, 28, 10350 and 179% (red, beside the flame), all
 exact.
+
+**Three silent misreads found in real use, and fixed (2026-10-07).** A second number on the same
+game, small white counts drawn over artwork, read wrong in ways the header test never showed:
+
+- **A "1" drawn 2 pixels wide vanished.** The sliver rule dropped it with no `?`, so 41 read as 4
+  and 17 as 7. A thin run is now kept when it's as tall as the digits and on their rows.
+- **"19" came out as "1 9".** The empty columns either side of a thin 1 were measured as a space.
+  A caller taking the last group would have read 9. Gaps now treat a narrow character as a
+  full-width cell.
+- **A taught sample was wrong.** One "9" in the font was a 7, so 47 read as 49. Shape matching
+  is only as good as what it was taught: read the true value from an enlarged crop, not from the
+  tool. That font's 5 and 6 also overlap at 0.71, just over the default bar, which is why a font
+  can now carry its own `cutoff`.
+
+Held-out test on 47 reads from screenshots the font was never taught from:
+
+| | Right | Unread (`?`) | Wrong |
+|---|---|---|---|
+| Before | 24 | 17 | **6** |
+| After | 45 | 2 | **0** |
+
+The header test above is unchanged by these fixes (41 right, 3 flagged, 0 wrong).
 
 **What didn't work, and why the design is what it is.** The first version shrank each character
 to 12x16 and averaged the difference over every pixel. It never misread either, but it couldn't
